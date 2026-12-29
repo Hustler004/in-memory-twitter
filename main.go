@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -11,57 +12,91 @@ type User struct {
 	followers map[string]bool
 	following map[string]bool
 	tweets    []*Tweet
+	mu        sync.RWMutex
 }
 
-var registeredUser = make(map[string]*User)
+type Users struct {
+	registeredUser map[string]*User
+	mu             sync.RWMutex
+}
+
+func NewUsers() *Users {
+	return &Users{registeredUser: make(map[string]*User)}
+}
+
+func (s *Users) getUser(id string) (*User, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	user, ok := s.registeredUser[id]
+	return user, ok
+}
+
+var users = NewUsers()
 
 func CreateUser(name string, user_id string) (*User, error) {
-	if _, ok := registeredUser[user_id]; ok {
-		return nil, fmt.Errorf("User already exists!")
+	users.mu.Lock()
+	defer users.mu.Unlock()
+
+	if _, ok := users.registeredUser[user_id]; ok {
+		return nil, fmt.Errorf("user %q already exists", user_id)
 	}
-	registeredUser[user_id] = &User{name: name, user_id: user_id, followers: make(map[string]bool), following: make(map[string]bool)}
-	return registeredUser[user_id], nil
+
+	user := &User{
+		name:      name,
+		user_id:   user_id,
+		followers: make(map[string]bool),
+		following: make(map[string]bool),
+	}
+	users.registeredUser[user_id] = user
+	return user, nil
 }
 
 func (U *User) Follow(user_id string) error {
-
-	if err := ValidateCaller(user_id); err != nil {
+	if err := ValidateCaller(U.user_id); err != nil {
 		return err
 	}
 
 	if U.user_id == user_id {
-		return fmt.Errorf("Self follow not allowed!")
+		return fmt.Errorf("self follow is not allowed")
 	}
 
-	if _, ok := registeredUser[user_id]; !ok {
-		return fmt.Errorf("User which is to be followed, not found!!")
+	target, ok := users.getUser(user_id)
+	if !ok {
+		return fmt.Errorf("user %q not found", user_id)
 	}
 
-	if isFollower, ok := registeredUser[user_id].followers[U.user_id]; ok && isFollower == true {
-		return fmt.Errorf("Already following %s", user_id)
+	unlock := lockUserPair(U, target)
+	defer unlock()
+
+	if U.following[user_id] {
+		return fmt.Errorf("already following %s", user_id)
 	}
 	U.following[user_id] = true
-	registeredUser[user_id].followers[U.user_id] = true
+	target.followers[U.user_id] = true
 
 	return nil
 }
 
 func (U *User) UnFollow(user_id string) error {
-
-	if err := ValidateCaller(user_id); err != nil {
+	if err := ValidateCaller(U.user_id); err != nil {
 		return err
 	}
 
-	if _, ok := registeredUser[user_id]; !ok {
-		return fmt.Errorf("User which is to be unfollowed, not found!!")
+	target, ok := users.getUser(user_id)
+	if !ok {
+		return fmt.Errorf("user %q not found", user_id)
 	}
-	if isFollower, ok := registeredUser[user_id].followers[U.user_id]; ok && isFollower == false {
-		return fmt.Errorf("Already not following %s", user_id)
+
+	unlock := lockUserPair(U, target)
+	defer unlock()
+
+	if !U.following[user_id] {
+		return fmt.Errorf("not following %s", user_id)
 	}
 	delete(U.following, user_id)
-	delete(registeredUser[user_id].followers, U.user_id)
+	delete(target.followers, U.user_id)
 	return nil
-
 }
 
 type Tweet struct {
@@ -82,8 +117,10 @@ func (U *User) PostTweet(content string) error {
 		return err
 	}
 	if content == "" {
-		return fmt.Errorf("can't post empty tweet")
+		return fmt.Errorf("can't post an empty tweet")
 	}
+	U.mu.Lock()
+	defer U.mu.Unlock()
 	newTweet := NewTweet(U.user_id, content)
 	U.tweets = append(U.tweets, newTweet)
 	return nil
@@ -93,22 +130,54 @@ func (U *User) GetNewsFeed() ([]*Tweet, error) {
 	if err := ValidateCaller(U.user_id); err != nil {
 		return nil, err
 	}
-	var tweetList []*Tweet
 
-	for conn_id, ok := range U.following {
-		if ok {
-			conn := registeredUser[conn_id]
-			for _, tweet := range conn.tweets {
-				tweetList = append(tweetList, tweet)
-			}
+	U.mu.RLock()
+	following := make([]string, 0, len(U.following))
+	for id := range U.following {
+		following = append(following, id)
+	}
+	U.mu.RUnlock()
+
+	var tweetList []*Tweet
+	for _, id := range following {
+		conn, ok := users.getUser(id)
+		if !ok {
+			continue
 		}
+
+		conn.mu.RLock()
+		tweetList = append(tweetList, conn.tweets...)
+		conn.mu.RUnlock()
 	}
 
 	return tweetList, nil
 }
 
+func lockUserPair(a, b *User) func() {
+	if a == b {
+		a.mu.Lock()
+		return a.mu.Unlock
+	}
+
+	if a.user_id < b.user_id {
+		a.mu.Lock()
+		b.mu.Lock()
+		return func() {
+			b.mu.Unlock()
+			a.mu.Unlock()
+		}
+	}
+
+	b.mu.Lock()
+	a.mu.Lock()
+	return func() {
+		a.mu.Unlock()
+		b.mu.Unlock()
+	}
+}
+
 func ValidateCaller(user_id string) error {
-	if _, ok := registeredUser[user_id]; !ok {
+	if _, ok := users.getUser(user_id); !ok {
 		return fmt.Errorf("User doesn't exist")
 	}
 	return nil
